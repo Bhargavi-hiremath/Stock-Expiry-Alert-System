@@ -2,11 +2,217 @@ import csv, io, math, os, secrets, time
 from datetime import date, datetime, timedelta
 from functools import wraps
 from zoneinfo import ZoneInfo
-from flask import Flask, Response, abort, flash, g, redirect, render_template, request, session, url_for
+from flask import Flask, Response, abort, flash, g, redirect, render_template_string, request, session, url_for
 import supa
 from supa import SupaError, select, api, rpc
 
 app = Flask(__name__)
+
+
+# These templates are kept inside app.py so the app does not depend on a
+# separate templates/ folder when deployed to Vercel.
+PAGE_TEMPLATE = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} | ShelfWatch</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Arial, sans-serif; background: #f5f6fa; color: #222; }
+    header { background: #263b32; color: white; padding: 17px 5%; }
+    header a { color: white; text-decoration: none; margin-right: 16px; }
+    main { max-width: 1100px; margin: 28px auto; padding: 0 18px; }
+    h1 { margin-top: 0; }
+    .panel { background: white; border-radius: 10px; padding: 20px; margin: 18px 0; box-shadow: 0 2px 10px #0000000d; }
+    .flash { padding: 12px; border-radius: 6px; margin: 10px 0; background: #e8f4ea; }
+    .danger { background: #fdeaea; } .warning { background: #fff4d8; }
+    label { display: block; margin: 12px 0 5px; font-weight: bold; }
+    input, select { width: 100%; max-width: 520px; padding: 10px; border: 1px solid #bbb; border-radius: 5px; }
+    button, .btn { display: inline-block; border: 0; border-radius: 5px; padding: 10px 15px; margin: 12px 6px 4px 0; background: #28734c; color: white; text-decoration: none; cursor: pointer; }
+    .danger-btn { background: #b73535; }
+    table { width: 100%; border-collapse: collapse; min-width: 600px; }
+    th, td { padding: 10px; border-bottom: 1px solid #e4e4e4; text-align: left; }
+    th { background: #edf2ee; }
+    .table-wrap { overflow-x: auto; }
+    .filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+    .filters label { margin-top: 0; }
+    .filters input { width: auto; }
+    .muted { color: #666; }
+  </style>
+</head>
+<body>
+<header>
+  <strong>ShelfWatch</strong>
+  {% if session.get('token') %}
+    <nav style="margin-top:12px">
+      <a href="{{ url_for('dashboard') }}">Dashboard</a>
+      <a href="{{ url_for('product_list') }}">Products</a>
+      <a href="{{ url_for('suppliers') }}">Suppliers</a>
+      <a href="{{ url_for('purchases') }}">Purchases</a>
+      <a href="{{ url_for('sales') }}">Sales</a>
+      <a href="{{ url_for('report', name='stock') }}">Stock report</a>
+      <form method="post" action="{{ url_for('logout') }}" style="display:inline">
+        <input type="hidden" name="csrf" value="{{ session.get('csrf', '') }}">
+        <button type="submit">Logout</button>
+      </form>
+    </nav>
+  {% endif %}
+</header>
+<main>
+  <h1>{{ title }}</h1>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  {% if fields %}
+  <section class="panel">
+    <h2>{{ button or 'Save' }}</h2>
+    <form method="post" action="{{ request.path }}">
+      <input type="hidden" name="csrf" value="{{ session.get('csrf', '') }}">
+      {% for field in fields %}
+        {% if field.type == 'hidden' %}
+          <input type="hidden" name="{{ field.name }}" value="{{ field.value }}">
+        {% else %}
+          <label for="{{ field.name }}">{{ field.label }}</label>
+          {% if field.type == 'select' %}
+            <select id="{{ field.name }}" name="{{ field.name }}" {% if field.required %}required{% endif %}>
+              {% for option_value, option_label in (field.options or []) %}
+                <option value="{{ option_value }}">{{ option_label }}</option>
+              {% endfor %}
+            </select>
+          {% else %}
+            <input id="{{ field.name }}" name="{{ field.name }}" type="{{ field.type }}"
+                   value="{{ field.value }}" {% if field.required %}required{% endif %}
+                   {% if field.type == 'number' %}step="any" min="0"{% endif %}>
+          {% endif %}
+        {% endif %}
+      {% endfor %}
+      <button type="submit">{{ button or 'Save' }}</button>
+    </form>
+  </section>
+  {% endif %}
+
+  {% if search or dated or export %}
+  <section class="panel">
+    <form method="get" class="filters">
+      {% if search %}
+        <label>Search<br><input name="q" value="{{ request.args.get('q', '') }}" placeholder="Search records"></label>
+      {% endif %}
+      {% if dated %}
+        <label>From date<br><input type="date" name="from" value="{{ request.args.get('from', '') }}"></label>
+        <label>To date<br><input type="date" name="to" value="{{ request.args.get('to', '') }}"></label>
+      {% endif %}
+      <button type="submit">Filter</button>
+      {% if export %}<a class="btn" href="{{ url_for('report', name=export, csv=1) }}">Export CSV</a>{% endif %}
+    </form>
+  </section>
+  {% endif %}
+
+  {% if cols %}
+  <section class="panel table-wrap">
+    <table>
+      <thead><tr>{% for col in cols %}<th>{{ col }}</th>{% endfor %}<th>Actions</th></tr></thead>
+      <tbody>
+      {% for cells, actions in rows %}
+        <tr>
+          {% for cell in cells %}<td>{{ cell }}</td>{% endfor %}
+          <td>
+            {% for label, target, is_post in actions %}
+              {% if is_post %}
+                <form method="post" action="{{ target }}" style="display:inline" onsubmit="return confirm('Are you sure?')">
+                  <input type="hidden" name="csrf" value="{{ session.get('csrf', '') }}">
+                  <button class="danger-btn" type="submit">{{ label }}</button>
+                </form>
+              {% else %}
+                <a class="btn" href="{{ target }}">{{ label }}</a>
+              {% endif %}
+            {% endfor %}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="{{ cols|length + 1 }}" class="muted">No records found.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>
+"""
+
+DASHBOARD_TEMPLATE = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard | ShelfWatch</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Arial, sans-serif; background: #f5f6fa; color: #222; }
+    header { background: #263b32; color: white; padding: 17px 5%; }
+    header a { color: white; text-decoration: none; margin-right: 16px; }
+    main { max-width: 1100px; margin: 28px auto; padding: 0 18px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 14px; }
+    .card, .panel { background: white; padding: 18px; border-radius: 10px; box-shadow: 0 2px 10px #0000000d; }
+    .value { font-size: 25px; font-weight: bold; margin-top: 8px; color: #28734c; }
+    table { width: 100%; border-collapse: collapse; min-width: 500px; }
+    th, td { padding: 10px; border-bottom: 1px solid #e4e4e4; text-align: left; }
+    th { background: #edf2ee; }
+    .table-wrap { overflow-x: auto; }
+    button { background: #28734c; color: white; border: 0; padding: 9px 13px; border-radius: 5px; cursor: pointer; }
+  </style>
+</head>
+<body>
+<header>
+  <strong>ShelfWatch</strong>
+  <nav style="margin-top:12px">
+    <a href="{{ url_for('dashboard') }}">Dashboard</a>
+    <a href="{{ url_for('product_list') }}">Products</a>
+    <a href="{{ url_for('suppliers') }}">Suppliers</a>
+    <a href="{{ url_for('purchases') }}">Purchases</a>
+    <a href="{{ url_for('sales') }}">Sales</a>
+    <a href="{{ url_for('report', name='stock') }}">Stock report</a>
+    <form method="post" action="{{ url_for('logout') }}" style="display:inline">
+      <input type="hidden" name="csrf" value="{{ session.get('csrf', '') }}">
+      <button type="submit">Logout</button>
+    </form>
+  </nav>
+</header>
+<main>
+  <h1>Inventory Dashboard</h1>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}<p>{{ message }}</p>{% endfor %}
+  {% endwith %}
+  <section class="grid">
+    {% for label, value, key in cards %}
+      <div class="card"><div>{{ label }}</div><div class="value">{{ value }}</div></div>
+    {% endfor %}
+  </section>
+  <section class="panel" style="margin-top:20px">
+    <h2>Recent stock movements</h2>
+    <div class="table-wrap">
+      <table>
+        <tbody>
+        {% for row in recent %}
+          <tr>{% for value in row %}<td>{{ value }}</td>{% endfor %}</tr>
+        {% else %}
+          <tr><td>No recent movements.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+</body>
+</html>
+"""
+
 
 # Vercel's deployment directory is read-only. Never create a secret-key file here.
 # Set SECRET_KEY in Vercel > Project Settings > Environment Variables.
@@ -81,7 +287,7 @@ def supabase_failed(e):
     g.failed = True
     if e.status == 401: session.clear(); flash("Sign in again.", "warning"); return redirect(url_for("login"))
     flash(str(e), "danger")
-    return render_template("page.html", title="Could not load this page", cols=[], rows=[], fields=None), 503
+    return render_template_string(PAGE_TEMPLATE, title="Could not load this page", cols=[], rows=[], fields=None), 503
 
 @app.after_request
 def headers(r):
@@ -105,7 +311,7 @@ def F(name, label, type="text", value="", options=None, required=True):
     return dict(name=name, label=label, type=type, value=value, options=options, required=required)
 
 def page(title, cols, rows, fields=None, button="Save", **kw):
-    return render_template("page.html", title=title, cols=cols, rows=rows, fields=fields, button=button, **kw)
+    return render_template_string(PAGE_TEMPLATE, title=title, cols=cols, rows=rows, fields=fields, button=button, **kw)
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -150,7 +356,7 @@ def dashboard():
       purchases=[sum(r["total"] for r in bought if r["date"] == d) for d in days],
       names=[p["name"] for p in ps[:15]], stock=[p["stock"] for p in ps[:15]])
     recent = api("GET", "movements", params=dict(order="date.desc", limit=8))
-    return render_template("dashboard.html", cards=cards, chart=chart, recent=[list(r.values()) for r in recent])
+    return render_template_string(DASHBOARD_TEMPLATE, cards=cards, chart=chart, recent=[list(r.values()) for r in recent])
 
 @app.route("/products", methods=["GET", "POST"])
 def product_list():
